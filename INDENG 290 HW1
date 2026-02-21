@@ -251,3 +251,99 @@ print(f"Forecasted peak date (March 2026):   {base_peak_date_fc}")
 
 coef = model_final.params.sort_values(key=lambda s: np.abs(s), ascending=False).head(8)
 print(coef)
+
+# 3c
+
+d_star = "2026-03-26"       
+L_star = 29212.01            
+
+def load_clean_hourly(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path).rename(columns={"CAISO Load (MW)": "load_mw"})
+    df["Date"] = pd.to_datetime(df["Date"])
+    df["Hour"] = df["Hour"].astype(int)
+    df["load_mw"] = pd.to_numeric(df["load_mw"], errors="coerce")
+
+    # average fall-back duplicates
+    df = df.groupby(["Date", "Hour"], as_index=False)["load_mw"].mean()
+
+    # hour-start timestamp (Hour=1 -> 00:00 start)
+    df["dt"] = df["Date"] + pd.to_timedelta(df["Hour"] - 1, unit="h")
+    df = df.sort_values("dt").set_index("dt")
+
+    # continuous hourly index + fill DST spring-forward missing hour
+    full_idx = pd.date_range(df.index.min(), df.index.max(), freq="h")
+    df = df.reindex(full_idx)
+    df["load_mw"] = df["load_mw"].interpolate(limit_direction="both")
+
+    return df
+
+def make_features(dt_index: pd.DatetimeIndex, K_annual: int = 1) -> pd.DataFrame:
+    X = pd.DataFrame(index=dt_index)
+    hour = dt_index.hour
+    dow  = dt_index.dayofweek
+    mon  = dt_index.month
+
+    X["hour_sin"] = np.sin(2*np.pi*hour/24.0)
+    X["hour_cos"] = np.cos(2*np.pi*hour/24.0)
+
+    X["dow_sin"] = np.sin(2*np.pi*dow/7.0)
+    X["dow_cos"] = np.cos(2*np.pi*dow/7.0)
+    X["is_weekend"] = (dow >= 5).astype(int)
+
+    X["mon_sin"] = np.sin(2*np.pi*mon/12.0)
+    X["mon_cos"] = np.cos(2*np.pi*mon/12.0)
+
+    doy = dt_index.dayofyear + dt_index.hour/24.0
+    for k in range(1, K_annual+1):
+        X[f"ann_sin{k}"] = np.sin(2*np.pi*k*doy/365.25)
+        X[f"ann_cos{k}"] = np.cos(2*np.pi*k*doy/365.25)
+    return X
+def fit_ols(df_hourly: pd.DataFrame, K_annual: int = 1):
+    y = df_hourly["load_mw"].astype(float)
+    X = make_features(df_hourly.index, K_annual=K_annual)
+    X = sm.add_constant(X, has_constant="add")
+    return sm.OLS(y, X).fit()
+
+def predict_ols(model, idx: pd.DatetimeIndex, K_annual: int = 1) -> pd.Series:
+    Xf = make_features(idx, K_annual=K_annual)
+    Xf = sm.add_constant(Xf, has_constant="add")
+    Xf = Xf.reindex(columns=model.model.exog_names, fill_value=0.0)
+    return pd.Series(model.predict(Xf), index=idx)
+
+# 1) Fit f
+hourly = load_clean_hourly(DATA_PATH)
+model_final = fit_ols(hourly, K_annual=K_ANNUAL)
+
+# 2) Forecast all 24 hours on d*
+d0 = pd.Timestamp(d_star)
+idx_day = pd.date_range(d0, d0 + pd.Timedelta(days=1), freq="h", inclusive="left")  # hour-start 0..23
+pred_day = predict_ols(model_final, idx_day, K_annual=K_ANNUAL)
+
+# 3) Normalize 
+s = pred_day / pred_day.max()
+
+# 4) Convert 
+out = pd.DataFrame({
+    "Hour_Ending": np.arange(1, 25),
+    "s_h": s.values,
+    "L_h_MW": s.values * L_star
+})
+
+
+alpha = L_star / pred_day.max()
+peak_hour_ending = int(pred_day.idxmax().hour + 1)
+
+print(f"Peak hour ending on d*: HE {peak_hour_ending}")
+print(f"Raw max forecast on d*: {pred_day.max():,.2f} MW")
+print(f"Alpha scaling (L*/rawmax): {alpha:.6f}")
+
+print(out.round({"s_h": 3, "L_h_MW": 2}).to_string(index=False))
+
+plt.figure(figsize=(9,4))
+plt.plot(out["Hour_Ending"], out["s_h"], marker="o")
+plt.title(f"Shape factors on d* = {d_star} (normalized by daily max)")
+plt.xlabel("Hour ending (1–24)")
+plt.ylabel("s_h = L_h / L*")
+plt.xticks(range(1,25,2))
+plt.tight_layout()
+plt.show()
