@@ -1,0 +1,253 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+DATA_PATH = "CAISOHourlyLoadCSV.csv"
+
+# preprocessing
+def load_clean_hourly_with_flags(path: str):
+    raw = pd.read_csv(path).rename(columns={"CAISO Load (MW)": "load_mw"})
+    raw["Date"] = pd.to_datetime(raw["Date"])
+    raw["Hour"] = raw["Hour"].astype(int)
+    raw["load_mw"] = pd.to_numeric(raw["load_mw"], errors="coerce")
+
+    # check duplicates
+    dup_counts = raw.groupby(["Date", "Hour"]).size()
+    n_dup_cells = int((dup_counts > 1).sum())
+
+    # reduce DST fall-back duplicates: average
+    df = raw.groupby(["Date", "Hour"], as_index=False)["load_mw"].mean()
+
+    # create hour-start timestamp
+    df["dt"] = df["Date"] + pd.to_timedelta(df["Hour"] - 1, unit="h")
+    df = df.sort_values("dt").set_index("dt")
+
+    # reindex to continuous hourly timeline
+    full_idx = pd.date_range(df.index.min(), df.index.max(), freq="h")
+    df = df.reindex(full_idx)
+
+    # flag missing hours created by reindex (DST spring-forward)
+    df["was_missing"] = df["load_mw"].isna().astype(int)
+
+    # fill missing with interpolation
+    df["load_mw"] = df["load_mw"].interpolate(limit_direction="both")
+
+    # restore calendar columns
+    df["Date"] = df.index.normalize()
+    df["hour_start"] = df.index.hour
+    df["Hour"] = df["hour_start"] + 1 
+    df["dow"] = df.index.dayofweek
+    df["month"] = df.index.month
+    df["year"] = df.index.year
+
+    meta = {
+        "raw_rows": len(raw),
+        "date_min": str(raw["Date"].min().date()),
+        "date_max": str(raw["Date"].max().date()),
+        "dup_cells_before_avg": n_dup_cells,
+        "missing_hours_after_reindex": int(df["was_missing"].sum()),
+        "final_rows": len(df),
+    }
+    return df, meta
+
+hourly, meta = load_clean_hourly_with_flags(DATA_PATH)
+
+print("=== Data summary ===")
+for k, v in meta.items():
+    print(f"{k}: {v}")
+
+print("\n=== Load stats (MW) ===")
+print(hourly["load_mw"].describe(percentiles=[0.01,0.05,0.5,0.95,0.99]).to_string())
+
+# sanity checks
+print("\n=== Sanity checks ===")
+print("Any NaN after interpolation?", hourly["load_mw"].isna().any())
+print("Min load (MW):", float(hourly["load_mw"].min()))
+print("Max load (MW):", float(hourly["load_mw"].max()))
+
+# 1) Full-year time series + monthly peak/mean
+fig = plt.figure(figsize=(12,4))
+plt.plot(hourly.index, hourly["load_mw"], linewidth=0.6)
+plt.title("CAISO Hourly Load (MW) - Full Sample")
+plt.xlabel("Datetime")
+plt.ylabel("MW")
+plt.tight_layout()
+plt.show()
+
+monthly = hourly["load_mw"].resample("MS").agg(["mean","max","min"])
+fig = plt.figure(figsize=(10,4))
+plt.plot(monthly.index, monthly["mean"], marker="o", label="Monthly mean")
+plt.plot(monthly.index, monthly["max"], marker="o", label="Monthly peak (max hour)")
+plt.title("Monthly Mean vs Monthly Peak Load")
+plt.xlabel("Month")
+plt.ylabel("MW")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# 2) Distribution (overall + by month)
+fig = plt.figure(figsize=(8,4))
+plt.hist(hourly["load_mw"], bins=60)
+plt.title("Distribution of Hourly Load (MW)")
+plt.xlabel("MW")
+plt.ylabel("Count")
+plt.tight_layout()
+plt.show()
+
+
+# 3) Average daily shape (hour-of-day) + avoid DST confusion
+hod = hourly.groupby("hour_start")["load_mw"].agg(["mean","std","count"])
+fig = plt.figure(figsize=(9,4))
+plt.plot(hod.index, hod["mean"], marker="o")
+plt.title("Average Load by Hour of Day (hour-start)")
+plt.xlabel("Hour start (0=midnight)")
+plt.ylabel("MW")
+plt.xticks(range(0,24,2))
+plt.tight_layout()
+plt.show()
+
+# By month
+fig = plt.figure(figsize=(10,5))
+for m in sorted(hourly["month"].unique()):
+    tmp = hourly[hourly["month"]==m].groupby("hour_start")["load_mw"].mean()
+    plt.plot(tmp.index, tmp.values, linewidth=1, label=f"M{m:02d}")
+plt.title("Hour-of-day profile by month (means)")
+plt.xlabel("Hour start")
+plt.ylabel("MW")
+plt.xticks(range(0,24,2))
+plt.legend(ncol=4, fontsize=8)
+plt.tight_layout()
+plt.show()
+
+# 4) Weekly pattern (day-of-week)
+
+dow = hourly.groupby("dow")["load_mw"].mean()
+fig = plt.figure(figsize=(7,4))
+plt.bar(dow.index, dow.values)
+plt.title("Average Load by Day of Week (0=Mon ... 6=Sun)")
+plt.xlabel("Day of week")
+plt.ylabel("MW")
+plt.tight_layout()
+plt.show()
+
+
+# 6) Heatmap: day x hour 
+
+pick_year = 2025
+pick_month = 3
+sub = hourly[(hourly["year"]==pick_year) & (hourly["month"]==pick_month)].copy()
+sub["day"] = sub.index.day
+mat = sub.pivot_table(index="day", columns="hour_start", values="load_mw", aggfunc="mean").sort_index()
+
+fig = plt.figure(figsize=(11,5))
+plt.imshow(mat.values, aspect="auto")
+plt.title(f"Heatmap: Load (MW) by Day x Hour-start ({pick_year}-{pick_month:02d})")
+plt.xlabel("Hour start")
+plt.ylabel("Day of month")
+plt.xticks(ticks=np.arange(0,24,2), labels=[str(h) for h in range(0,24,2)])
+plt.yticks(ticks=np.arange(0,mat.shape[0],2), labels=[str(d) for d in mat.index[::2]])
+plt.colorbar(label="MW")
+plt.tight_layout()
+plt.show()
+
+# Feature engineering
+def make_features(dt_index: pd.DatetimeIndex, K_annual: int = 1) -> pd.DataFrame:
+    X = pd.DataFrame(index=dt_index)
+
+    hour = dt_index.hour
+    dow = dt_index.dayofweek
+    mon = dt_index.month
+
+    # daily
+    X["hour_sin"] = np.sin(2 * np.pi * hour / 24.0)
+    X["hour_cos"] = np.cos(2 * np.pi * hour / 24.0)
+
+    # weekly
+    X["dow_sin"] = np.sin(2 * np.pi * dow / 7.0)
+    X["dow_cos"] = np.cos(2 * np.pi * dow / 7.0)
+    X["is_weekend"] = (dow >= 5).astype(int)
+
+    # monthly
+    X["mon_sin"] = np.sin(2 * np.pi * mon / 12.0)
+    X["mon_cos"] = np.cos(2 * np.pi * mon / 12.0)
+
+    # annual
+    doy = dt_index.dayofyear + dt_index.hour / 24.0
+    for k in range(1, K_annual + 1):
+        X[f"ann_sin{k}"] = np.sin(2 * np.pi * k * doy / 365.25)
+        X[f"ann_cos{k}"] = np.cos(2 * np.pi * k * doy / 365.25)
+
+    return X
+
+# Fit
+def fit_ols(df_hourly: pd.DataFrame, K_annual: int = 1):
+    y = df_hourly["load_mw"].astype(float)
+    X = make_features(df_hourly.index, K_annual=K_annual)
+    X = sm.add_constant(X, has_constant="add")
+    model = sm.OLS(y, X).fit()
+    return model
+
+def predict_ols(model, idx: pd.DatetimeIndex, K_annual: int = 1) -> pd.Series:
+    Xf = make_features(idx, K_annual=K_annual)
+    Xf = sm.add_constant(Xf, has_constant="add")
+    Xf = Xf.reindex(columns=model.model.exog_names, fill_value=0.0)
+    return pd.Series(model.predict(Xf), index=idx)
+
+def month_peak_from_hourly(series: pd.Series):
+
+    peak_dt = series.idxmax()
+    peak_mw = float(series.loc[peak_dt])
+    peak_date = str(pd.Timestamp(peak_dt).date())
+    hour_ending = int(pd.Timestamp(peak_dt).hour + 1)
+    return peak_mw, peak_dt, peak_date, hour_ending
+
+
+# Forcast
+hourly = load_clean_hourly(DATA_PATH)
+
+train_bt = hourly.loc[:pd.Timestamp(BACKTEST_TRAIN_END)]
+test_bt_idx = pd.date_range(BACKTEST_MONTH_START, BACKTEST_MONTH_END_EXCL, freq="h", inclusive="left")
+
+model_bt = fit_ols(train_bt, K_annual=K_ANNUAL)
+pred_bt = predict_ols(model_bt, test_bt_idx, K_annual=K_ANNUAL)
+
+pred_peak_bt, pred_peak_dt_bt, pred_peak_date_bt, pred_hour_ending_bt = month_peak_from_hourly(pred_bt)
+actual_march25 = hourly.loc[BACKTEST_MONTH_START : "2025-03-31 23:00:00", "load_mw"]
+actual_peak_bt = float(actual_march25.max())
+actual_peak_dt_bt = actual_march25.idxmax()
+actual_peak_date_bt = str(pd.Timestamp(actual_peak_dt_bt).date())
+actual_hour_ending_bt = int(pd.Timestamp(actual_peak_dt_bt).hour + 1)
+
+# Peak bias 
+bias_add_mw = actual_peak_bt - pred_peak_bt
+bias_mult = actual_peak_bt / pred_peak_bt
+
+# Final fit
+model_final = fit_ols(hourly, K_annual=K_ANNUAL)
+
+# March 2026
+idx_fc = pd.date_range(FORECAST_MONTH_START, FORECAST_MONTH_END_EXCL, freq="h", inclusive="left")
+pred_fc = predict_ols(model_final, idx_fc, K_annual=K_ANNUAL)
+
+base_peak_fc, base_peak_dt_fc, base_peak_date_fc, base_hour_ending_fc = month_peak_from_hourly(pred_fc)
+
+peak_fc_add = base_peak_fc + bias_add_mw
+peak_fc_mult = base_peak_fc * bias_mult
+
+point_forecast_mw = peak_fc_add
+
+print("===== Backtest (Train: <= Feb 28, 2025; Test: Mar 2025) =====")
+print(f"Predicted Mar-2025 peak (base model): {pred_peak_bt:,.2f} MW on {pred_peak_date_bt} (Hour ending {pred_hour_ending_bt})")
+print(f"Actual    Mar-2025 peak:             {actual_peak_bt:,.2f} MW on {actual_peak_date_bt} (Hour ending {actual_hour_ending_bt})")
+print(f"Monthly-peak absolute error (MW):    {abs(actual_peak_bt - pred_peak_bt):,.2f}")
+print(f"Estimated peak bias (additive):      {bias_add_mw:,.2f} MW")
+print(f"Estimated peak bias (multiplicative):{bias_mult:.4f}x")
+
+print("\n===== Forecast (Mar 2026) =====")
+print(f"Base model peak (before bias adj):   {base_peak_fc:,.2f} MW on {base_peak_date_fc} (Hour ending {base_hour_ending_fc})")
+print(f"Point forecast (ADD bias adj):       {peak_fc_add:,.2f} MW")
+print(f"Point forecast (MULT bias adj):      {peak_fc_mult:,.2f} MW")
+print(f"Forecasted peak date (March 2026):   {base_peak_date_fc}")
+
+coef = model_final.params.sort_values(key=lambda s: np.abs(s), ascending=False).head(8)
+print(coef)
